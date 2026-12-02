@@ -1,5 +1,6 @@
 import {optionalProperties,normalizeEmoji} from './note-properties.js';
 import {safeName} from './core.js';
+import {mergeItems} from './merge.js';
 const encode=new TextEncoder();
 export const signature=item=>JSON.stringify(item);
 export const keyOf=item=>item.kind+':'+item.id;
@@ -43,8 +44,23 @@ export function headsOf(index){
  for(const entry of index)if(!referenced.has(entry.revision)){const group=groups.get(entry.key)||[];group.push(entry.revision);groups.set(entry.key,group);}
  for(const heads of groups.values())heads.sort();return groups;
 }
+// Nearest revision that every head descends from: the base of a three-way merge.
+export function commonAncestor(index,revisions){
+ const ancestors=rev=>{const seen=new Set(),pending=[rev];while(pending.length){const next=pending.pop();if(seen.has(next))continue;seen.add(next);pending.push(...index.get(next)?.parents||[]);}return seen;};
+ let common=null;
+ for(const rev of revisions){const set=ancestors(rev);common=common?new Set([...common].filter(r=>set.has(r))):set;}
+ const shared=[...common||[]],covered=new Set();
+ for(const rev of shared)for(const older of ancestors(rev))if(older!==rev)covered.add(older);
+ return shared.filter(rev=>!covered.has(rev)).sort()[0]||null;
+}
 // Append-only revisions avoid lost writes: there is no shared mutable manifest or
 // last-writer-wins overwrite. Only headers are cached locally; text stays in notes.
+//
+// baseline[key] is the revision this device's copy of an item descends from.
+// It advances the moment a local edit is queued for upload, so further typing
+// continues the same line of history instead of forking from a stale parent.
+// Concurrent edits from other devices are merged three-way into the same note:
+// the merge never creates duplicate notes and never drops text.
 export class FilenSync extends EventTarget {
  constructor({db,local,apply,before=async()=>{},enabled=()=>true}){super();Object.assign(this,{db,local,apply,before,enabled});this.status='disconnected';this.lastSync=0;this.message='Non collegato';}
  notify(status,message){this.status=status;this.message=message;this.dispatchEvent(new Event('change'));}
@@ -65,8 +81,19 @@ export class FilenSync extends EventTarget {
  }
  async run(){
   this.notify('syncing','Sincronizzazione…');await this.before();
-  const provider=this.provider,account=this.account;
+  const record=this.record;record.outbox||={};
+  // Baselines of items already applied survive a failure later in the same pass.
+  try{if(await this.pass(this.provider,this.account,record)){record.lastSync=this.lastSync=Date.now();this.notify('ready','Sincronizzato');}}
+  finally{await this.db.put('settings',record);}
+ }
+ async pass(provider,account,record){
   const remote=new Set(await provider.list());
+  // Finish uploads interrupted by a crash, reload or lost connection. The local
+  // baseline already points at them, so they must exist before anything else.
+  for(const [revision,entry] of Object.entries(record.outbox)){
+   if(!remote.has(revision))await provider.write(revision,entry.name,entry.content);
+   remote.add(revision);delete record.outbox[revision];
+  }
   const cached=(await this.db.all('filen-revisions')).filter(r=>r.account===account);
   // Missing revisions are not interpreted as note deletions. Recreate them only
   // through an explicit reconnect/recovery; never erase local text on listing loss.
@@ -81,50 +108,55 @@ export class FilenSync extends EventTarget {
   for(let at=0;at<unknown.length;at+=4)await Promise.all(unknown.slice(at,at+4).map(async rev=>remember(await parseEvent(await provider.read(rev),rev))));
   for(const entry of index.values())for(const parent of entry.parents)if(!index.has(parent)||index.get(parent).key!==entry.key)throw Error('Cronologia cloud incompleta: riprova quando la connessione è stabile.');
   const get=async rev=>{if(!bodies.has(rev))bodies.set(rev,await parseEvent(await provider.read(rev),rev));return bodies.get(rev);};
-  const publish=async(item,parents)=>{
+  const publish=async(item,parents,local=false)=>{
    const event=await eventFor(item,parents),content=serializeEvent(event);
    if(encode.encode(content).byteLength>16*1024*1024)throw Error('Nota troppo grande per Filen (limite 16 MB). La copia locale resta salvata.');
-   if(!remote.has(event.revision))await provider.write(event.revision,`${safeName(item.kind==='note'?item.title:item.name).slice(0,80)}--${event.revision}.${item.kind==='note'?'md':'json'}`,content);
+   if(!remote.has(event.revision)){
+    const name=`${safeName(item.kind==='note'?item.title:item.name).slice(0,80)}--${event.revision}.${item.kind==='note'?'md':'json'}`;
+    if(local){
+     // Write-ahead: the pending upload and the advanced baseline are stored in
+     // one atomic record before any network wait.
+     record.outbox[event.revision]={name,content};
+     record.baseline[keyOf(event.item)]={heads:[event.revision],hash:await digest(signature(event.item))};
+     await this.db.put('settings',record);
+    }
+    await provider.write(event.revision,name,content);delete record.outbox[event.revision];
+   }else if(local)record.baseline[keyOf(event.item)]={heads:[event.revision],hash:await digest(signature(event.item))};
    remote.add(event.revision);await remember(event);return event;
   };
   let heads=headsOf([...index.values()]);
-  // Upload only edits relative to the last applied baseline. If another device
-  // edited offline too, these revisions remain siblings and are recovered below.
+  // Upload local edits as children of the revision they were made from.
   const observed=new Map(this.local().map(item=>[keyOf(item),item]));
   for(const item of observed.values()){
-   if(this.stopping)return;
-   const key=keyOf(item),base=this.record.baseline[key],current=heads.get(key)||[];
-   if(base?.hash===await digest(signature(item)))continue;
-   if(!base&&current.length===1&&signature((await get(current[0])).item)===signature(item))continue;
-   await publish(item,base?.heads||[]);
+   if(this.stopping)return false;
+   const key=keyOf(item),base=record.baseline[key],hash=await digest(signature(item));
+   if(base?.hash===hash)continue;
+   if(!base){
+    // First contact: adopt an identical cloud version instead of uploading a twin.
+    let adopted=null;for(const rev of heads.get(key)||[])if(signature((await get(rev)).item)===signature(item)){adopted=rev;break;}
+    if(adopted){record.baseline[key]={heads:[adopted],hash};continue;}
+   }
+   await publish(item,base?.heads||[],true);
   }
-  heads=headsOf([...index.values()]);let conflicts=0;
+  heads=headsOf([...index.values()]);
   for(const [key,revisions] of [...heads].sort(([a],[b])=>a.localeCompare(b))){
-   if(this.stopping)return;
+   if(this.stopping)return false;
    const local=observed.get(key),expected=local?signature(local):null;
-   const base=this.record.baseline[key];
+   const base=record.baseline[key];
    if(base&&base.heads.join()===revisions.join()&&base.hash===await digest(expected||''))continue;
    const versions=await Promise.all(revisions.map(get));
-   // Deterministic winner on every device; every distinct losing note is copied.
-   const winner=versions.at(-1),seen=new Set([signature({...winner.item,id:'',updated:0})]);
-   if(winner.item.kind==='note')for(const event of versions.slice(0,-1)){
-    const equivalent=signature({...event.item,id:'',updated:0});if(seen.has(equivalent))continue;seen.add(equivalent);
-    const copy=cleanItem({...event.item,id:'recovered-'+event.revision,title:event.item.title+' · copia recuperata',deleted:false});
-    const copyKey=keyOf(copy),existing=this.local().find(n=>keyOf(n)===copyKey);
-    // Never recreate an already edited/deleted recovery copy.
-    if(!heads.has(copyKey)&&!this.record.baseline[copyKey]){
-     const saved=await publish(copy,[]);
-     if(!existing&&!await this.apply(copy,null))continue;
-     this.record.baseline[copyKey]={heads:[saved.revision],hash:await digest(signature(copy))};conflicts++;
-    }
+   let merged=versions[0];
+   if(versions.length>1){
+    // Same order on every device: the most recently edited version is merged last.
+    versions.sort((a,b)=>(a.item.updated||0)-(b.item.updated||0)||a.revision.localeCompare(b.revision));
+    const ancestor=commonAncestor(index,revisions),origin=ancestor?(await get(ancestor)).item:null;
+    merged=await publish(versions.slice(1).reduce((item,next)=>cleanItem(mergeItems(origin,item,next.item)),versions[0].item),revisions);
    }
-   let merged=winner;
-   if(versions.length>1)merged=await publish(winner.item,revisions);
    // apply performs a compare-and-swap against current in-memory editor content;
-   // typing during any network wait is never overwritten.
-   if(await this.apply(merged.item,expected))this.record.baseline[key]={heads:[merged.revision],hash:await digest(signature(merged.item))};
+   // typing during any network wait is never overwritten. When it declines, the
+   // baseline stays on this device's own revision and the next pass merges again.
+   if(await this.apply(merged.item,expected))record.baseline[key]={heads:[merged.revision],hash:await digest(signature(merged.item))};
   }
-  this.record.lastSync=Date.now();await this.db.put('settings',this.record);this.lastSync=this.record.lastSync;
-  this.notify('ready',conflicts?`${conflicts} copie recuperate: entrambe le modifiche conservate.`:'Sincronizzato');
+  return true;
  }
 }

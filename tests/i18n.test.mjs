@@ -31,5 +31,4 @@ test('translations preserve named placeholders and do not interpret user text as
  assert.equal(translate('Aperta {title}.',{title},'en'),`Opened ${title}.`);
  assert.equal(translate('Aperta {title}.',{title},'it'),`Aperta ${title}.`);
  assert.equal(translate('personal note body',{},'en'),'personal note body');
- assert.equal(translate('2 copie recuperate: entrambe le modifiche conservate.',{},'en'),'2 recovered copies: both edits preserved.');
 });

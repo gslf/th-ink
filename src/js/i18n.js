@@ -24,9 +24,7 @@ export function setLanguagePreference(value,{persist=true}={}){
 export function translate(source,values={},lang=language){
  let message=lang==='en'?(english[source]??source):source;
  if(lang==='en'&&!Object.hasOwn(english,source)){
-  const conflicts=String(source).match(/^(\d+) copie recuperate: entrambe le modifiche conservate\.$/);
   const missing=String(source).match(/^Modello locale mancante \((\d+)\)\. Esegui npm run setup:voice\.$/);
-  if(conflicts){message=english['{count} copie recuperate: entrambe le modifiche conservate.'];values={count:conflicts[1]};}
   if(missing){message=english['Modello locale mancante ({status}). Esegui npm run setup:voice.'];values={status:missing[1]};}
  }
  return String(message).replace(/\{(\w+)\}/g,(match,key)=>Object.hasOwn(values,key)?String(values[key]):match);

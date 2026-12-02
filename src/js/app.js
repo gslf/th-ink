@@ -1,6 +1,7 @@
 import {NoteFont,noteFonts,noteSizes} from './note-font.js';
 import {mountLibrary} from './library-actions.js';
 import {createToast} from './toast.js';
+import {VERSION} from './version.js';
 import {Publisher} from './publisher.js';
 import {publishSettings} from './publish-ui.js';
 import {pruneReminderMetadata,freshRestoredReminders} from './reminder-model.js';
@@ -65,7 +66,7 @@ async function applySyncItem(item,expected){
   if(current&&signature(current)===signature(item))return true;
   const {kind,...value}=item;value.trashGroup=value.trashGroup||null;if(kind==='folder')value.deleted=!!value.deleted;
   if(kind==='folder'){
-   const ancestors=new Set([value.id]);let parent=value.parent;while(parent){if(ancestors.has(parent))throw Error(t('La struttura delle cartelle cloud contiene un ciclo.'));ancestors.add(parent);parent=state.folders.find(f=>f.id===parent)?.parent;}
+   const ancestors=new Set([value.id]);let parent=value.parent;while(parent){if(ancestors.has(parent)){value.parent=null;break;}ancestors.add(parent);parent=state.folders.find(f=>f.id===parent)?.parent;}
    await db.put('folders',value);const old=state.folders.find(f=>f.id===value.id);if(old)Object.assign(old,value);else state.folders.push(value);
   }else{
    Object.assign(value,noteProperties(value));
@@ -370,7 +371,7 @@ async function settings(){
  row(extra,t('Importa una cartella'),t('Mantiene le sottocartelle.'),t('Scegli'),()=>execute('importFolder'));
  row(extra,t('Voce offline'),t('Italiano e inglese sul dispositivo.'),t('Apri'),()=>{closeModal();return setMode('voice');});
  extra.append(text('p',t('Le note restano in questo browser. Esporta una copia prima di cancellarne i dati.')));
- const status=text('p',t('Archivio locale'),'storage-info');el.append(status);try{const usage=await navigator.storage.estimate();status.textContent=t('{size} MB su questo dispositivo',{size:new Intl.NumberFormat(getLocale(),{maximumFractionDigits:1}).format((usage.usage||0)/1024/1024)});}catch{}
+ const status=text('p',t('Archivio locale'),'storage-info');el.append(status);const version=text('p','th.ink '+VERSION,'storage-info');version.dataset.appVersion=VERSION;el.append(version);try{const usage=await navigator.storage.estimate();status.textContent=t('{size} MB su questo dispositivo',{size:new Intl.NumberFormat(getLocale(),{maximumFractionDigits:1}).format((usage.usage||0)/1024/1024)});}catch{}
 }
 
 async function changeLanguage(value,{persist=true}={}){

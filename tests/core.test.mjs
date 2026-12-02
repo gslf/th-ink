@@ -48,3 +48,7 @@ test('Dependency-free UTF-8 ZIP, headers, and content',async()=>{
 });
 
 test('Markdown table with safe cells',()=>{const html=renderMarkdown('| Nome | Valore |\n| --- | --- |\n| **Caffè** | <script> |');assert.ok(html.includes('<table>'));assert.ok(html.includes('<strong>Caffè</strong>'));assert.ok(html.includes('&lt;script&gt;'));});
+
+import {VERSION} from '../src/js/version.js';
+import {readFileSync} from 'node:fs';
+test('Version shown in the interface matches package.json',()=>{assert.equal(VERSION,JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version);});

@@ -527,7 +527,6 @@ export default {
   "{count} note importate.": "{count} notes imported.",
   "Risultato {number}: {title}": "Result {number}: {title}",
   "¶ {paragraph} · Frase {sentence}{selection}": "¶ {paragraph} · Sentence {sentence}{selection}",
-  "{count} copie recuperate: entrambe le modifiche conservate.": "{count} recovered copies: both edits preserved.",
   "Modello locale mancante ({status}). Esegui npm run setup:voice.": "Local model missing ({status}). Run npm run setup:voice.",
   "Annulla operazione": "Undo",
   "Non è stato possibile attivare il microfono. Controlla i permessi del browser.": "Could not activate the microphone. Check browser permissions.",
