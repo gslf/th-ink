@@ -1,10 +1,34 @@
 import {codeBlocks} from './code-blocks.js';
-import {EditorState,Compartment,EditorSelection} from '@codemirror/state';
-import {EditorView,keymap,drawSelection} from '@codemirror/view';
+import {EditorState,Compartment,EditorSelection,RangeSetBuilder} from '@codemirror/state';
+import {EditorView,keymap,drawSelection,Decoration,ViewPlugin} from '@codemirror/view';
 import {defaultKeymap} from '@codemirror/commands';
 import {markdown} from '@codemirror/lang-markdown';
 import {syntaxHighlighting,HighlightStyle} from '@codemirror/language';
 import {tags} from '@lezer/highlight';
+
+// Hanging indent for list items: wrapped lines continue under the item's text,
+// not under its marker. The marker prefix is measured in the note font, so the
+// alignment holds for proportional type and any text size.
+const listPrefix=/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/;
+const listIndent=ViewPlugin.fromClass(class{
+ constructor(view){this.widths=new Map();this.font='';this.canvas=document.createElement('canvas').getContext('2d');this.decorations=this.build(view);}
+ update(update){if(update.docChanged||update.viewportChanged||update.geometryChanged)this.decorations=this.build(update.view);}
+ build(view){
+  const css=getComputedStyle(view.contentDOM),font=css.font+'|'+css.letterSpacing,limit=view.contentDOM.clientWidth*.6,builder=new RangeSetBuilder();
+  if(font!==this.font){this.font=font;this.widths.clear();if(this.canvas){this.canvas.font=css.font;if('letterSpacing' in this.canvas)this.canvas.letterSpacing=css.letterSpacing;}}
+  if(!this.canvas)return builder.finish();
+  for(const {from,to} of view.visibleRanges)for(let pos=from;pos<=to;){
+   const line=view.state.doc.lineAt(pos),prefix=listPrefix.exec(line.text)?.[0];
+   if(prefix&&prefix.length<line.length){
+    let width=this.widths.get(prefix);
+    if(width===undefined){width=Math.round(this.canvas.measureText(prefix.replace(/\t/g,'    ')).width*100)/100;this.widths.set(prefix,width);}
+    if(width>0&&width<limit)builder.add(line.from,line.from,Decoration.line({attributes:{class:'cm-list-line',style:`--list-indent:${width}px`}}));
+   }
+   pos=line.to+1;
+  }
+  return builder.finish();
+ }
+},{decorations:plugin=>plugin.decorations});
 
 // Keep the app's plain-Markdown storage/selection interface. All editing and
 // geometry are handled by one view, with no textarea mirror or height collapse.
@@ -33,7 +57,7 @@ export function createMarkdownEditor(host,scroller,{newline}={}){
   {tag:tags.processingInstruction,color:'var(--muted)'}
  ]);
  const view=new EditorView({parent:host,state:EditorState.create({extensions:[
-  codeBlocks,markdown({addKeymap:false,extensions:[{remove:['SetextHeading']}]}),syntaxHighlighting(style),EditorView.lineWrapping,
+  codeBlocks,listIndent,markdown({addKeymap:false,extensions:[{remove:['SetextHeading']}]}),syntaxHighlighting(style),EditorView.lineWrapping,
   drawSelection({cursorBlinkRate:0,drawRangeCursor:true}),editable.of([EditorState.readOnly.of(false),EditorView.editable.of(true)]),
   EditorView.contentAttributes.of(()=>({'aria-label':host.getAttribute('aria-label')||'Markdown',lang:host.lang||document.documentElement.lang,spellcheck:'true'})),
   // App undo and formatting shortcuts must reach the shared history handler.

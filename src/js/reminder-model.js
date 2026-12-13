@@ -51,5 +51,6 @@ export class ReminderIndex{
   for(const r of rs)if(!n.deleted&&markers.has(r.id))this.rows.set(n.id+':'+r.id,{...r,noteId:n.id,title:n.title});
   this.version++;return true;
  }
+ remove(id){const old=this.notes.get(id);if(!old)return;for(const r of old.reminders)this.rows.delete(id+':'+r.id);this.notes.delete(id);this.version++;}
  payload(id){const n=this.notes.get(id);return {id:n.id,title:n.title.slice(0,200),updated:n.updated,reminders:n.reminders.map(r=>({...r,active:!n.deleted&&n.markers.has(r.id)}))};}
 }

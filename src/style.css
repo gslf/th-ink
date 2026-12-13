@@ -350,6 +350,10 @@ button:disabled{opacity:.5}
 @media(prefers-reduced-motion:no-preference){#editor{transition:color 180ms ease}}
 /* List labels keep body typography at every depth, in both editing and reading. */
 #editor .cm-content{tab-size:4}
+/* List items sit slightly inset and wrap under their own text, not under the marker. */
+#editor .cm-line.cm-list-line:not(.cm-code-line){padding-left:calc(var(--list-indent) + .75em);text-indent:calc(-1*var(--list-indent))}
+/* The voice caret mirror lays text out flat; keep both in step. */
+.voice-mode #editor .cm-line.cm-list-line{padding-left:0;text-indent:0}
 .markdown ul,.markdown ol,.markdown li{font-size:inherit;line-height:inherit}
 .markdown ul,.markdown ol{padding-inline-start:1.8em}
 .markdown li>ul,.markdown li>ol{margin-block:.25em}

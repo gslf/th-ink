@@ -32,6 +32,20 @@ export class Storage {
   });
   for(const note of mirrors)await this.mirrorNote(note);
  }
+ // Permanently removes trashed items. Text, history, tombstones and reminder
+ // cancellations commit together, so a crash cannot leave a half-emptied trash.
+ async purge({notes=[],folders=[],reminders=[],tombstones=[]}){
+  const names=['notes','folders','history','settings'];
+  await new Promise((resolve,reject)=>{
+   let tx;try{tx=this.db.transaction(names,'readwrite',{durability:'strict'});}catch(error){if(!(error instanceof TypeError))throw error;tx=this.db.transaction(names,'readwrite');}
+   for(const id of notes){tx.objectStore('notes').delete(id);tx.objectStore('history').delete(id);}
+   for(const id of folders)tx.objectStore('folders').delete(id);
+   for(const value of reminders)tx.objectStore('settings').put({id:'reminder-deletion:'+value,value});
+   tx.objectStore('settings').put({id:'purged',value:structuredClone(tombstones)});
+   tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Salvataggio annullato'));
+  });
+  if(this.files)for(const id of notes)await this.files.removeEntry(`${id}.md`).catch(()=>{});
+ }
  async saveNote(note){
   const incoming=(note.reminders||[]).map(r=>r.id);pruneReminderMetadata(note);
   const copy=structuredClone(note),kept=new Set((copy.reminders||[]).map(r=>r.id));

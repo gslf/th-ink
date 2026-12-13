@@ -10,6 +10,7 @@ import {TagIndex} from './tag-index.js';
 import {t,getLocale,getLanguage,getLanguagePreference,configureLanguage,setLanguagePreference,validPreference,bindStaticTranslations,updateLanguageMetadata} from './i18n.js';
 import {FilenSession} from './filen-session.js';
 import {FilenSync,cleanItem,keyOf,signature} from './filen-sync.js';
+import {isTombstone,tombstone} from './merge.js';
 import {createFilen,FilenProvider} from './filen-provider.js';
 import {filenSettings} from './filen-ui.js';
 import {DailyBackup} from './daily-backup.js';
@@ -37,7 +38,7 @@ configureLanguage(languageStorageKey);
 const translateStatic=bindStaticTranslations(document.body);
 translateStatic();updateLanguageMetadata();
 const editor=$('#editor'),title=$('#note-title'),db=new Storage(),voice=new LocalVoice();
-const state={tagIndex:new TagIndex(),notes:[],folders:[],current:null,filter:'all',sort:'updated',preview:false,mode:'keyboard',undo:new Map(),redo:new Map(),pending:null,request:0,paletteMode:'commands',paletteIndex:0,saveQueue:Promise.resolve(),dirty:new Set(),saving:0,readOnly:false,clipboard:'',searchResults:[]};
+const state={purged:new Map(),tagIndex:new TagIndex(),notes:[],folders:[],current:null,filter:'all',sort:'updated',preview:false,mode:'keyboard',undo:new Map(),redo:new Map(),pending:null,request:0,paletteMode:'commands',paletteIndex:0,saveQueue:Promise.resolve(),dirty:new Set(),saving:0,readOnly:false,clipboard:'',searchResults:[]};
 let searchWorker,saveTimer,editGroupTimer,editGroup=false,wakeLock=null,listTimer;
 const channel='BroadcastChannel' in window?new BroadcastChannel('th-ink'):null;
 voice.lang=getLocale();
@@ -57,13 +58,61 @@ publisher.addEventListener('change',()=>document.querySelectorAll('[data-publish
 function showPublish(){return publishSettings({modal,publisher,folders:state.folders,notes:state.notes,readOnly:state.readOnly});}
 cloud.addEventListener('change',()=>document.querySelectorAll('[data-filen-status]').forEach(el=>el.textContent=t(cloud.message)));
 dailyBackup.addEventListener('change',()=>{document.querySelectorAll('[data-backup-status]').forEach(el=>el.textContent=dailyBackup.config.lastRequested?t('Download richiesto: ')+dailyBackup.config.lastRequested:t('Uno ZIP al giorno durante l’uso dell’app.'));document.querySelectorAll('[data-backup-download]').forEach(el=>el.disabled=!dailyBackup.blob);});
-function syncItems(){return [...state.folders.map(f=>cleanItem({...f,kind:'folder',parent:f.parent||null})),...state.notes.map(n=>cleanItem({...n,kind:'note',folder:n.folder||null}))];}
-function currentSyncItem(item){const value=(item.kind==='note'?state.notes:state.folders).find(n=>n.id===item.id);return value?cleanItem({...value,kind:item.kind}):null;}
+// Permanently deleted items stay known to the cloud as tombstones, unless the
+// same id is alive again (for example after restoring a backup).
+const purgedItem=entry=>cleanItem(tombstone(entry.kind,entry.id,entry.at));
+function syncItems(){
+ const items=[...state.folders.map(f=>cleanItem({...f,kind:'folder',parent:f.parent||null})),...state.notes.map(n=>cleanItem({...n,kind:'note',folder:n.folder||null}))];
+ if(!state.purged.size)return items;
+ const alive=new Set(items.map(keyOf));
+ return [...items,...[...state.purged.values()].filter(e=>!alive.has(e.kind+':'+e.id)).map(purgedItem)];
+}
+function currentSyncItem(item){const value=(item.kind==='note'?state.notes:state.folders).find(n=>n.id===item.id);if(value)return cleanItem({...value,kind:item.kind});const gone=state.purged.get(keyOf(item));return gone?purgedItem(gone):null;}
+function unindex(ids){for(const id of ids){state.tagIndex.remove(id);state.undo.delete(id);state.redo.delete(id);state.dirty.delete(id);}reminders.forget(ids);searchWorker?.postMessage({type:'remove',ids});}
+const firstNote=()=>state.notes.find(n=>!n.deleted)?.id||null;
+// Removes items for good. Returns true when the open note was among them.
+async function purgeItems(entries){
+ const noteIds=new Set(entries.filter(e=>e.kind==='note').map(e=>e.id)),folderIds=new Set(entries.filter(e=>e.kind==='folder').map(e=>e.id));
+ const gone=state.notes.filter(n=>noteIds.has(n.id)),purged=new Map(state.purged);
+ for(const e of entries)purged.set(e.kind+':'+e.id,{kind:e.kind,id:e.id,at:e.at||Date.now()});
+ await db.purge({notes:[...noteIds],folders:[...folderIds],reminders:gone.flatMap(n=>(n.reminders||[]).map(r=>n.id+':'+r.id)),tombstones:[...purged.values()]});
+ state.purged=purged;state.notes=state.notes.filter(n=>!noteIds.has(n.id));state.folders=state.folders.filter(f=>!folderIds.has(f.id));
+ unindex([...noteIds]);for(const id of folderIds)tree.collapsed.delete(id);
+ if(folderIds.has(state.filter))state.filter='all';
+ refresh();dailyBackup.invalidate();channel?.postMessage({type:'library-changed'});await reminders.persist();
+ return noteIds.has(state.current);
+}
+async function purgeTrash(){
+ if(state.readOnly)throw Error('Archivio in sola lettura.');
+ await flush();
+ // Anything still alive inside a trashed folder moves to the top level first.
+ const folders=new Set(state.folders.filter(f=>f.deleted).map(f=>f.id));
+ const patches=[...state.notes.filter(n=>!n.deleted&&folders.has(n.folder)).map(n=>({kind:'note',id:n.id,before:{folder:n.folder},after:{folder:null}})),...state.folders.filter(f=>!f.deleted&&folders.has(f.parent)).map(f=>({kind:'folder',id:f.id,before:{parent:f.parent},after:{parent:null}}))];
+ if(patches.length)await library.apply(patches,{remember:false});
+ const entries=[...state.notes.filter(n=>n.deleted).map(n=>({kind:'note',id:n.id})),...state.folders.filter(f=>f.deleted).map(f=>({kind:'folder',id:f.id}))];
+ if(!entries.length)return;
+ const operation=state.saveQueue.catch(()=>{}).then(()=>purgeItems(entries));state.saveQueue=operation;
+ const reopen=await operation;library.clearHistory();
+ if(reopen)await openNote(firstNote());
+ cloud.schedule();toast(t('Cestino svuotato.'));
+}
+function emptyTrash(){
+ if(state.readOnly)return toast(t('Archivio in sola lettura.'));
+ const count=state.notes.filter(n=>n.deleted).length+state.folders.filter(f=>f.deleted).length;
+ if(!count)return toast(t('Il cestino è vuoto.'));
+ const el=modal(t('Svuotare il cestino?'));
+ el.append(text('p',count===1?t('1 elemento sarà eliminato definitivamente. Non potrai annullare.'):t('{count} elementi saranno eliminati definitivamente. Non potrai annullare.',{count})));
+ const actions=text('div','','buttons'),confirm=button(t('Svuota cestino'),async()=>{confirm.disabled=true;try{await purgeTrash();closeModal();}finally{confirm.disabled=false;}},'primary'),cancel=button(t('Annulla'),closeModal);
+ actions.append(confirm,cancel);el.append(actions);setTimeout(()=>cancel.focus(),0);
+}
 async function applySyncItem(item,expected){
  if(state.readOnly)return false;
+ let reopen=false;
  const operation=state.saveQueue.catch(()=>{}).then(async()=>{
   const current=currentSyncItem(item);if((current?signature(current):null)!==expected)return false;
   if(current&&signature(current)===signature(item))return true;
+  // Another device emptied its trash: drop the local copy as well.
+  if(isTombstone(item)){reopen=await purgeItems([{kind:item.kind,id:item.id,at:item.updated}]);return true;}
   const {kind,...value}=item;value.trashGroup=value.trashGroup||null;if(kind==='folder')value.deleted=!!value.deleted;
   if(kind==='folder'){
    const ancestors=new Set([value.id]);let parent=value.parent;while(parent){if(ancestors.has(parent)){value.parent=null;break;}ancestors.add(parent);parent=state.folders.find(f=>f.id===parent)?.parent;}
@@ -78,8 +127,12 @@ async function applySyncItem(item,expected){
    if(state.current===value.id){const stack=state.undo.get(value.id)||[];if(current){stack.push({title:current.title,body:current.body,...noteProperties(current),start:editor.selectionStart,end:editor.selectionEnd});state.undo.set(value.id,stack.slice(-100));state.redo.set(value.id,[]);}const start=editor.selectionStart,end=editor.selectionEnd;spoken.cancel();title.value=value.title;editor.value=value.body;editor.setSelectionRange(Math.min(start,value.body.length),Math.min(end,value.body.length));title.readOnly=editor.readOnly=!!value.deleted;count();resize();if(state.preview){$('#preview').innerHTML=renderMarkdown(value.body);reminders.decorate();}}
    $('#save-state').textContent=t('Salvataggio…');try{await db.saveNote(value);if(old)old.reminders=value.reminders||[];}catch(e){state.dirty.add(value.id);$('#save-state').textContent=t('Non salvato');throw e;}finally{updateSaveStatus();}index([value]);channel?.postMessage({type:'changed',id:value.id});
   }
+  if(state.purged.delete(keyOf(item)))await db.put('settings',{id:'purged',value:[...state.purged.values()]});
   refresh();renderNoteProperties();if(note()){const path=folderPath(note().folder,state.folders).join(' / ');$('#breadcrumb').textContent=path||t('Appunti');$('#folder-label').textContent=note().deleted?t('NEL CESTINO'):path||t('Senza cartella');$('#pin-note').textContent=note().pinned?'✦':'☆';$('#pin-note').setAttribute('aria-pressed',String(!!note().pinned));}dailyBackup.invalidate();return true;
- });state.saveQueue=operation;return operation;
+ });state.saveQueue=operation;
+ // Opening another note waits on the save queue, so it runs after this step.
+ void operation.then(()=>{if(reopen&&!note())return openNote(firstNote());}).catch(report);
+ return operation;
 }
 function showFilen(){if(state.readOnly)return toast(t('Collega Filen dalla finestra principale.'));return filenSettings({modal,sync:cloud,session:filenSession,remembered:()=>filenSession.remembered,connect:async(credentials,remember)=>{
  ++filenAuthEpoch;const sdk=await createFilen();await sdk.login(credentials);
@@ -186,6 +239,7 @@ function renderList(){
  document.querySelectorAll('[data-filter]').forEach(b=>b.classList.toggle('active',b.dataset.filter===state.filter||b.dataset.filter==='all'&&!['pinned','trash','tags','reminders'].includes(state.filter)));
  $('#tag-count').textContent=state.tagIndex.groups.size;
  $('#add-folder').hidden=['tags','reminders'].includes(state.filter);
+ const bin=$('#empty-trash');bin.hidden=state.filter!=='trash';bin.disabled=state.readOnly||!(state.notes.some(n=>n.deleted)||state.folders.some(f=>f.deleted));bin.title=t('Svuota cestino');bin.setAttribute('aria-label',bin.title);
  $('#all-count').textContent=state.tagIndex.active;$('#pin-count').textContent=state.tagIndex.pinned;
  $('#tree-heading').textContent=state.filter==='trash'?t('CESTINO'):state.filter==='pinned'?t('PREFERITE'):state.filter==='tags'?t('Tags'):state.filter==='reminders'?'Reminders':t('ARCHIVIO');
  const folder=state.folders.find(f=>f.id===state.filter);$('.new-note').title=folder?t('Nuova nota in ')+folder.name:t('Nuova nota senza cartella');
@@ -245,12 +299,12 @@ async function addFolder(name,parent=null){if(state.readOnly)throw Error(t('Arch
 function folderForm(){form(t('Un posto per le idee.'),[{name:'name',label:t('Nome della cartella'),required:true},{name:'parent',label:t('Dentro la cartella'),options:folderOptions(),value:state.folders.some(f=>f.id===state.filter&&!f.deleted)?state.filter:''}],async values=>{const f=await addFolder(values.name,values.parent||null);state.filter=f.id;tree.reveal(f.id,state.folders);refresh();});}
 async function mutate(fn){const n=note();if(!n)return;fn(n);n.updated=Date.now();scheduleSave(n);await flush();refresh();}
 const commandList=[
- ['copy','Copia selezione','Ctrl C'],['cut','Taglia selezione',''],['paste','Incolla','Ctrl V'],['indent','Aumenta rientro','Tab'],['outdent','Riduci rientro','Shift Tab'],['table','Inserisci tabella',''],['clearFormat','Rimuovi formattazione',''],['duplicateParagraph','Duplica paragrafo',''],['moveUp','Sposta paragrafo sopra',''],['moveDown','Sposta paragrafo sotto',''],['new','Nuova nota','Ctrl Alt N'],['search','Cerca nelle note','Ctrl K'],['folder','Nuova cartella',''],['bold','Grassetto','Ctrl B'],['italic','Corsivo','Ctrl I'],['strike','Barrato',''],['heading','Titolo Markdown',''],['bullet','Elenco puntato',''],['numbered','Elenco numerato',''],['task','Lista di attività',''],['toggleTask','Spunta attività',''],['quote','Citazione',''],['code','Codice inline',''],['codeBlock','Blocco codice',''],['link','Collegamento',''],['reminder','Inserisci reminder',''],['date','Inserisci data',''],['undo','Annulla modifica','Ctrl Z'],['redo','Ripeti modifica','Ctrl Shift Z'],['selectAll','Seleziona tutto',''],['selectParagraph','Seleziona paragrafo',''],['previous','Paragrafo precedente',''],['next','Paragrafo successivo',''],['start','Vai a inizio nota',''],['end','Vai a fine nota',''],['read','Leggi la nota ad alta voce',''],['readParagraph','Leggi il paragrafo',''],['readSelection','Leggi la selezione',''],['stopReading','Ferma lettura',''],['where','Leggi la posizione',''],['properties','Emoji e tag',''],['rename','Rinomina nota',''],['move','Sposta nota',''],['pin','Aggiungi / rimuovi preferita',''],['duplicate','Duplica nota',''],['replace','Trova e sostituisci','Ctrl S'],['replaceAllNotes','Trova e sostituisci in tutte le note','Alt S'],['deletePrevious','Cancella paragrafo precedente',''],['deleteParagraph','Cancella paragrafo',''],['deleteSelection','Cancella selezione',''],['export','Esporta nota Markdown',''],['archive','Esporta archivio ZIP',''],['import','Importa file Markdown',''],['importFolder','Importa cartella Markdown',''],['history','Cronologia della nota',''],['trash','Sposta nel cestino / ripristina',''],['focus','Modalità concentrazione','Ctrl Shift F'],['preview','Scrivi / leggi','Ctrl Shift P'],['save','Salva',''],['help','Guida ai comandi vocali',''],['settings','Preferenze','']
+ ['copy','Copia selezione','Ctrl C'],['cut','Taglia selezione',''],['paste','Incolla','Ctrl V'],['indent','Aumenta rientro','Tab'],['outdent','Riduci rientro','Shift Tab'],['table','Inserisci tabella',''],['clearFormat','Rimuovi formattazione',''],['duplicateParagraph','Duplica paragrafo',''],['moveUp','Sposta paragrafo sopra',''],['moveDown','Sposta paragrafo sotto',''],['new','Nuova nota','Ctrl Alt N'],['search','Cerca nelle note','Ctrl K'],['folder','Nuova cartella',''],['bold','Grassetto','Ctrl B'],['italic','Corsivo','Ctrl I'],['strike','Barrato',''],['heading','Titolo Markdown',''],['bullet','Elenco puntato',''],['numbered','Elenco numerato',''],['task','Lista di attività',''],['toggleTask','Spunta attività',''],['quote','Citazione',''],['code','Codice inline',''],['codeBlock','Blocco codice',''],['link','Collegamento',''],['reminder','Inserisci reminder',''],['date','Inserisci data',''],['undo','Annulla modifica','Ctrl Z'],['redo','Ripeti modifica','Ctrl Shift Z'],['selectAll','Seleziona tutto',''],['selectParagraph','Seleziona paragrafo',''],['previous','Paragrafo precedente',''],['next','Paragrafo successivo',''],['start','Vai a inizio nota',''],['end','Vai a fine nota',''],['read','Leggi la nota ad alta voce',''],['readParagraph','Leggi il paragrafo',''],['readSelection','Leggi la selezione',''],['stopReading','Ferma lettura',''],['where','Leggi la posizione',''],['properties','Emoji e tag',''],['rename','Rinomina nota',''],['move','Sposta nota',''],['pin','Aggiungi / rimuovi preferita',''],['duplicate','Duplica nota',''],['replace','Trova e sostituisci','Ctrl S'],['replaceAllNotes','Trova e sostituisci in tutte le note','Alt S'],['deletePrevious','Cancella paragrafo precedente',''],['deleteParagraph','Cancella paragrafo',''],['deleteSelection','Cancella selezione',''],['export','Esporta nota Markdown',''],['archive','Esporta archivio ZIP',''],['import','Importa file Markdown',''],['importFolder','Importa cartella Markdown',''],['history','Cronologia della nota',''],['trash','Sposta nel cestino / ripristina',''],['emptyTrash','Svuota cestino',''],['focus','Modalità concentrazione','Ctrl Shift F'],['preview','Scrivi / leggi','Ctrl Shift P'],['save','Salva',''],['help','Guida ai comandi vocali',''],['settings','Preferenze','']
 ];
 async function execute(id,args={},source='keyboard'){
  const n=note();
  if(state.readOnly&&!['search','settings','help','archive','export','focus','preview','palette','more','read','readParagraph','readSelection','readPrevious','stopReading','where','start','end','previous','next','selectAll','selectParagraph','open','commands','dictation','stop','cancel'].includes(id))return feedback(t('Archivio aperto in un’altra finestra. Chiudila e ricarica per modificare.'));
- if(n?.deleted&&!['trash','new','search','folder','settings','help','archive','import','importFolder','export','history','focus','preview','save','palette','more','read','readParagraph','readPrevious','readSelection','stopReading','commands','dictation','stop','confirm','cancel'].includes(id))return toast(t('Ripristina prima la nota dal cestino.'));
+ if(n?.deleted&&!['trash','emptyTrash','new','search','folder','settings','help','archive','import','importFolder','export','history','focus','preview','save','palette','more','read','readParagraph','readPrevious','readSelection','stopReading','commands','dictation','stop','confirm','cancel'].includes(id))return toast(t('Ripristina prima la nota dal cestino.'));
  if(source==='voice'&&['deletePrevious','deleteParagraph','deleteSelection','trash','replace'].includes(id)){
   if(!n)return;state.pending={id,args,noteId:n.id,body:n.body,selection:[editor.selectionStart,editor.selectionEnd]};return feedback(t('Confermi la modifica? Di’ conferma oppure annulla comando.'));
  }
@@ -289,6 +343,7 @@ async function execute(id,args={},source='keyboard'){
  case 'duplicate':if(!n)return;{const copy=await library.duplicate({kind:'note',id:n.id});if(copy)return openNote(copy.id);return;}
  case 'replaceAllNotes':return openFindReplace('all');
  case 'replace':if(!n)return;if(args.from){if(!editor.value.includes(args.from))return feedback(t('Testo non trovato.'));checkpoint();editor.value=editor.value.split(args.from).join(args.to);return changed();}return openFindReplace('note');
+ case 'emptyTrash':return emptyTrash();
  case 'trash':if(!n)return;return library.perform({kind:'note',id:n.id},n.deleted?'restore':'trash');
  case 'export':if(n)download(new Blob([markdown(n)],{type:'text/markdown;charset=utf-8'}),safeName(n.title)+'.md');return;
  case 'archive':await flush();download(archive(state.notes,state.folders),'th-ink-'+new Date().toISOString().slice(0,10)+'.zip');return;
@@ -510,7 +565,7 @@ title.addEventListener('beforeinput',()=>{if(!editGroup){checkpoint();editGroup=
 editor.addEventListener('keydown',e=>{if(e.key==='Tab'&&!e.ctrlKey&&!e.metaKey){e.preventDefault();execute(e.shiftKey?'outdent':'indent').catch(report);}if(e.key==='Escape'){voice.stopReading();$('.format-bar button').focus();}});
 editor.addEventListener('input',changed);title.addEventListener('input',()=>{title.value=title.value.replace(/[\r\n]+/g,' ');changed();});editor.addEventListener('blur',()=>{editGroup=false;});title.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();focusEditor();}});
 $('#write-tab').onclick=()=>setPreview(false);$('#preview-tab').onclick=()=>setPreview(true);$('#pin-note').onclick=()=>{execute('pin').catch(report);$('#pin-note').classList.remove('pin-pop');requestAnimationFrame(()=>$('#pin-note').classList.add('pin-pop'));};
-$('#add-folder').onclick=folderForm;$('#sort').onclick=()=>{state.sort=state.sort==='updated'?'title':'updated';renderList();swapList();toast(state.sort==='title'?t('Note ordinate per titolo.'):t('Note ordinate per ultima modifica.'));};
+$('#add-folder').onclick=folderForm;$('#empty-trash').replaceChildren(icon('trash'));$('#empty-trash').onclick=()=>emptyTrash();$('#sort').onclick=()=>{state.sort=state.sort==='updated'?'title':'updated';renderList();swapList();toast(state.sort==='title'?t('Note ordinate per titolo.'):t('Note ordinate per ultima modifica.'));};
 $('#library-toggle').onclick=()=>{$('#app').classList.remove('focus');setLibrary(true);};$('#close-library').onclick=()=>setLibrary(false);
 document.addEventListener('keydown',e=>{if(!$('#app').classList.contains('library-open')||!mobileLayout.matches||$('#modal').open||$('#palette').open)return;if(e.key==='Escape'){e.preventDefault();setLibrary(false);}if(e.key==='Tab'){const targets=[...$('#sidebar').querySelectorAll('a,button,[tabindex="0"]')].filter(b=>!b.disabled&&b.getClientRects().length);const first=targets[0],last=targets.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
 $('#palette').addEventListener('close',()=>{$('#palette-input').setAttribute('aria-expanded','false');$('#palette-input').removeAttribute('aria-activedescendant');});
@@ -545,7 +600,10 @@ const library=mountLibrary({state,db,tree,flush,report,form,modal,closeModal,ope
 }});
 channel?.addEventListener('message',async({data})=>{if(data.type==='folders-changed'&&state.readOnly){state.folders=await db.all('folders');refresh();}});
 channel?.addEventListener('message',async({data})=>{if(data.type!=='library-changed'||!state.readOnly)return;
+ const known=state.notes.map(n=>n.id);
  [state.notes,state.folders]=await Promise.all([db.all('notes'),db.all('folders')]);index(state.notes);
+ const present=new Set(state.notes.map(n=>n.id));unindex(known.filter(id=>!present.has(id)));
+ if(state.current&&!note()){await openNote(firstNote());return refresh();}
  const n=note();if(n){const scroll=$('#document-scroll').scrollTop,start=editor.selectionStart,end=editor.selectionEnd;title.value=n.title;editor.value=n.body;editor.setSelectionRange(Math.min(start,n.body.length),Math.min(end,n.body.length));$('#document-scroll').scrollTop=scroll;if(state.preview){$('#preview').innerHTML=renderMarkdown(n.body);reminders.decorate();}}refresh();renderNoteProperties();
 });
 async function boot(){
@@ -558,6 +616,7 @@ async function boot(){
  tree.collapsed=new Set((await db.get('settings','collapsed-folders'))?.value||[]);
  if(navigator.locks)await new Promise(resolve=>{navigator.locks.request(($('#app').dataset.testDatabase?'th-ink-writer:'+$('#app').dataset.testDatabase:'th-ink-writer'),{ifAvailable:true},async lock=>{state.readOnly=!lock;resolve();if(lock)await new Promise(()=>{});}).catch(()=>resolve());});
  [state.notes,state.folders]=await Promise.all([db.all('notes'),db.all('folders')]);
+ state.purged=new Map(((await db.get('settings','purged'))?.value||[]).map(e=>[e.kind+':'+e.id,e]));
  if(!state.readOnly&&!(await db.get('settings','initialized'))){
   const ideas={id:uid(),name:t('Pensieri'),parent:null},work={id:uid(),name:t('Progetti'),parent:null};state.folders.push(ideas,work);for(const f of [ideas,work])await db.put('folders',f);
   const now=Date.now();state.notes=[{id:uid(),title:t('Uno spazio per pensare.'),body:t('Non tutto deve diventare qualcosa.\nA volte, basta scriverlo.\n\nQuesto è il tuo spazio: poche distrazioni, nessuna fretta. Un posto per raccogliere quello che ti passa per la testa e ritrovarlo quando serve.\n\n## Comincia da qui\n\n- Scrivi un pensiero, anche incompleto.\n- Dagli un posto, oppure lascialo libero.\n- Torna a leggerlo con occhi nuovi.\n\n> Le idee hanno bisogno di spazio. Non di rumore.\n\nLe note restano su questo dispositivo. Da Preferenze puoi esportarle come semplici file Markdown.'),folder:ideas.id,created:now,updated:now,pinned:true,deleted:false},{id:uid(),title:t('Le cose da ricordare'),body:t('- [ ] Fare spazio alle idee nuove\n- [ ] Finire quel libro sul comodino\n- [ ] Uscire a camminare, senza una meta\n\nLe piccole cose meritano un posto.'),folder:ideas.id,created:now-86400000,updated:now-86400000,pinned:false,deleted:false},{id:uid(),title:t('Meno, ma meglio.'),body:t('Un’idea per il prossimo progetto.\n\n## La domanda giusta\n\nCosa rimane, se togliamo tutto ciò che non serve?\n\nVelocità. Chiarezza. Una cosa fatta bene.'),folder:work.id,created:now-172800000,updated:now-172800000,pinned:false,deleted:false}];for(const n of state.notes)await db.saveNote(n);await db.put('settings',{id:'initialized',value:true});

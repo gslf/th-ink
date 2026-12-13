@@ -97,8 +97,22 @@ function trash(base,a,b,edited){
  const source=deleted?(b.deleted?b:a):null;
  return {deleted,...(source?.trashGroup?{trashGroup:source.trashGroup}:{})};
 }
+// An emptied trash leaves a tombstone: a trashed, empty item in the reserved
+// trash group. Older app versions simply show it as an empty item in the trash.
+export const PURGED='purged';
+export const isTombstone=item=>!!item&&!!item.deleted&&item.trashGroup===PURGED;
+export function tombstone(kind,id,at=0){
+ return kind==='folder'?{kind,id,name:'',parent:null,deleted:true,trashGroup:PURGED}:{kind:'note',id,title:'',body:'',folder:null,created:at,updated:at,pinned:false,deleted:true,trashGroup:PURGED};
+}
 // Merges two concurrent versions of one item against their common ancestor.
 export function mergeItems(base,a,b){
+ if(isTombstone(a)||isTombstone(b)){
+  // Permanent deletion wins over a copy still in the trash, never over one that
+  // another device restored or kept editing: that copy survives untouched.
+  if(isTombstone(a)&&isTombstone(b))return {...b};
+  const gone=isTombstone(a)?a:b,other=gone===a?b:a;
+  return {...(other.deleted?gone:other)};
+ }
  if(a.kind==='folder'){
   const emoji=pick(base,a,b,'emoji');
   return {kind:'folder',id:a.id,name:pick(base,a,b,'name'),parent:pick(base,a,b,'parent'),...(emoji?{emoji}:{}),...trash(base,a,b,()=>false)};

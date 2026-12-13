@@ -96,5 +96,5 @@ export function mountLibrary({state,db,tree,flush,changed,report,form,modal,clos
  }
  documentRoot.addEventListener('contextmenu',editorMenu);
  documentRoot.addEventListener('keydown',e=>{if(e.key==='ContextMenu'||e.key==='F10'&&e.shiftKey)editorMenu(e);});
- return {perform,duplicate,undo,moveDialog,folderEmoji,menu,interactions,apply,get busy(){return busy;}};
+ return {perform,duplicate,undo,moveDialog,folderEmoji,menu,interactions,apply,clearHistory(){history.length=0;feedback.hidden=true;},get busy(){return busy;}};
 }

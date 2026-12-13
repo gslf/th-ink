@@ -1,6 +1,6 @@
 import {optionalProperties,normalizeEmoji} from './note-properties.js';
 import {safeName} from './core.js';
-import {mergeItems} from './merge.js';
+import {mergeItems,isTombstone} from './merge.js';
 const encode=new TextEncoder();
 export const signature=item=>JSON.stringify(item);
 export const keyOf=item=>item.kind+':'+item.id;
@@ -135,6 +135,8 @@ export class FilenSync extends EventTarget {
     // First contact: adopt an identical cloud version instead of uploading a twin.
     let adopted=null;for(const rev of heads.get(key)||[])if(signature((await get(rev)).item)===signature(item)){adopted=rev;break;}
     if(adopted){record.baseline[key]={heads:[adopted],hash};continue;}
+    // Nothing to erase in a cloud that never held this item.
+    if(isTombstone(item)&&!heads.get(key)?.length)continue;
    }
    await publish(item,base?.heads||[],true);
   }

@@ -5,6 +5,7 @@ function ensure(bytes){const needed=bytes-engine.memory.buffer.byteLength;if(nee
 function pack(){if(!engine||!dirty)return;let offset=heap;for(const doc of docs.values())offset+=doc.bytes.length;ensure(offset+65536);let view=new Uint8Array(engine.memory.buffer);offset=heap;for(const doc of docs.values()){doc.offset=offset;view.set(doc.bytes,offset);offset+=doc.bytes.length;}queryOffset=offset;dirty=false;}
 self.onmessage=async({data})=>{
  if(data.type==='update'){for(const note of data.notes){const title=normalize(note.title);const text=title+'\n'+normalize(note.body);docs.set(note.id,{id:note.id,title,text,bytes:encoder.encode(text),deleted:note.deleted});}dirty=true;return;}
+ if(data.type==='remove'){for(const id of data.ids)docs.delete(id);dirty=true;return;}
  if(data.type!=='search')return;
  await ready;
  const begin=performance.now();const terms=normalize(data.query).trim().split(/\s+/).filter(Boolean);const ids=[];

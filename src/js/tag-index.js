@@ -13,6 +13,7 @@ export class TagIndex {
   if(!next.deleted)for(const [key,name] of keys){let group=this.groups.get(key);if(!group){group={id:'tag:'+encodeURIComponent(key),key,name,tag:true,members:new Map(),cache:null};this.groups.set(key,group);this.groupCache=null;}group.members.set(note.id,note);group.cache=null;}
   this.notes.set(note.id,next);this.version++;return true;
  }
+ remove(id){const old=this.notes.get(id);if(!old)return;this.upsert({id,tags:[],deleted:true,pinned:false,title:old.title,updated:old.updated,emoji:old.emoji});this.notes.delete(id);this.version++;}
  compare(locale){if(this.collator?.locale!==locale)this.collator={locale,compare:new Intl.Collator(locale).compare};return this.collator.compare;}
  ordered(locale){if(!this.groupCache||this.groupCache.locale!==locale){const compare=this.compare(locale);this.groupCache={locale,values:[...this.groups.values()].sort((a,b)=>compare(a.name,b.name))};}return this.groupCache.values;}
  members(group,sort,locale){if(!group.cache||group.cache.sort!==sort||group.cache.locale!==locale){const compare=this.compare(locale);group.cache={sort,locale,values:[...group.members.values()].sort(sort==='title'?(a,b)=>compare(a.title,b.title)||a.id.localeCompare(b.id):(a,b)=>b.updated-a.updated||a.id.localeCompare(b.id))};}return group.cache.values;}

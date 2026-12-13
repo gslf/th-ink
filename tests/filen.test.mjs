@@ -152,3 +152,19 @@ test('Filen: no path ever creates an extra note',async()=>{
  await settle(a,b);assert.equal(a.state.length,1);assert.equal(b.state.length,1);assert.equal(body(a),body(b));
  for(const text of r.files.values())assert.ok(!text.includes('copia recuperata'));
 });
+test('Filen: emptying the trash removes the note everywhere; an edit elsewhere survives',async()=>{
+ const {tombstone,isTombstone,mergeItems}=await import('../src/js/merge.js');
+ const purge=c=>{const at=c.state.findIndex(n=>n.id==='n1');c.state[at]=cleanItem(tombstone('note','n1',9));};
+ const r=new Remote(),a=await client(r,[note()]);await a.sync.sync();const b=await client(r);await b.sync.sync();
+ a.state[0].deleted=true;a.state[0].updated++;await a.sync.sync();purge(a);await a.sync.sync();await b.sync.sync();
+ assert.ok(isTombstone(b.state[0]));assert.equal(b.state[0].body,'');
+ const writes=r.writes;await a.sync.sync();await b.sync.sync();assert.equal(r.writes,writes);
+ // A device that kept writing wins over a purge it never saw.
+ const r2=new Remote(),c=await client(r2,[note()]);await c.sync.sync();const d=await client(r2);await d.sync.sync();
+ purge(c);edit(d,'Still needed.');await c.sync.sync();await d.sync.sync();await c.sync.sync();
+ assert.equal(c.state[0].body,'Still needed.');assert.equal(c.state[0].deleted,false);assert.deepEqual(c.state,d.state);
+ const gone=cleanItem(tombstone('note','n1',9)),trashed={...note(),deleted:true};
+ assert.ok(isTombstone(mergeItems(note(),gone,trashed)));assert.ok(isTombstone(mergeItems(note(),trashed,gone)));
+ // Tombstones of items the cloud never held are not uploaded.
+ const r3=new Remote(),e=await client(r3,[gone]);await e.sync.sync();assert.equal(r3.writes,0);
+});
