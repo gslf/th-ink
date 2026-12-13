@@ -25,6 +25,11 @@ export class FilenProvider {
   try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>16*1024*1024)throw Error('Nota cloud troppo grande.');parts.push(value);}}catch(e){await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
   return new Blob(parts).text();
  }
+ // Permanent: an emptied trash must not leave readable text in the cloud or in Filen's own trash.
+ async remove(revision){
+  const file=this.files.get(revision);if(!file)return;
+  await this.sdk.cloud().deleteFile({uuid:file.uuid});this.files.delete(revision);
+ }
  async write(revision,name,content){
   if(this.files.has(revision))return;
   const file=await this.sdk.cloud().uploadWebFile({parent:this.root,name,file:new File([content],name,{type:name.endsWith('.md')?'text/markdown':'application/json'})});

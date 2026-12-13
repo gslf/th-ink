@@ -17,6 +17,7 @@ class Remote {
  async list(){return [...this.files.keys()];}
  async read(rev){return this.files.get(rev);}
  async write(rev,name,text){this.writes++;this.files.set(rev,text);}
+ async remove(rev){this.files.delete(rev);}
 }
 const note=(body='Caffè. Italiano e English.')=>({kind:'note',id:'n1',title:'Titolo ☕',body,folder:null,created:1,updated:2,pinned:false,deleted:false});
 async function client(remote,items=[]){
@@ -167,4 +168,30 @@ test('Filen: emptying the trash removes the note everywhere; an edit elsewhere s
  assert.ok(isTombstone(mergeItems(note(),gone,trashed)));assert.ok(isTombstone(mergeItems(note(),trashed,gone)));
  // Tombstones of items the cloud never held are not uploaded.
  const r3=new Remote(),e=await client(r3,[gone]);await e.sync.sync();assert.equal(r3.writes,0);
+});
+test('Filen: an emptied trash erases the note text from the cloud on every path',async()=>{
+ const {tombstone,isTombstone}=await import('../src/js/merge.js');
+ const purge=c=>{const at=c.state.findIndex(n=>n.id==='n1');c.state[at]=cleanItem(tombstone('note','n1',9));};
+ const texts=r=>[...r.files.values()].join('\n');
+ const r=new Remote(),a=await client(r,[note('Secret one.'),{...note('Keep me.'),id:'n2'}]);await a.sync.sync();
+ edit(a,'Secret two.');await a.sync.sync();const b=await client(r);await b.sync.sync();assert.equal(r.files.size,3);
+ purge(a);await a.sync.sync();
+ // Only the empty tombstone and the untouched note remain.
+ assert.equal(r.files.size,2);assert.doesNotMatch(texts(r),/Secret|Titolo/);assert.match(texts(r),/Keep me\./);
+ // A device that cached the erased revisions, and a new one, both follow.
+ await b.sync.sync();assert.ok(isTombstone(b.state.find(n=>n.id==='n1')));assert.equal(b.state.find(n=>n.id==='n2').body,'Keep me.');
+ const c=await client(r);await c.sync.sync();assert.ok(isTombstone(c.state.find(n=>n.id==='n1')));
+ const writes=r.writes;for(const d of [a,b,c])await d.sync.sync();assert.equal(r.writes,writes);assert.equal(r.files.size,2);
+ // A device that purges after receiving the note erases too, and losing a
+ // revision of a live note still stops synchronization.
+ for(const [rev,text] of r.files)if(text.includes('Keep me.'))r.files.delete(rev);
+ await assert.rejects(b.sync.sync(),/Mancano versioni/);assert.equal(b.state.find(n=>n.id==='n2').body,'Keep me.');
+ // An edit made offline before the purge was seen survives with its whole text.
+ const r2=new Remote(),x=await client(r2,[note('Old text.')]);await x.sync.sync();const y=await client(r2);await y.sync.sync();
+ purge(x);await x.sync.sync();assert.equal(r2.files.size,1);
+ edit(y,'Old text.\nNew line.');await y.sync.sync();await x.sync.sync();await y.sync.sync();
+ assert.equal(x.state[0].body,'Old text.\nNew line.');assert.equal(x.state[0].deleted,false);assert.deepEqual(x.state,y.state);
+ // Purged again, everything including the first tombstone is erased.
+ purge(y);await y.sync.sync();assert.equal(r2.files.size,1);assert.doesNotMatch(texts(r2),/Old text|New line/);
+ await x.sync.sync();assert.ok(isTombstone(x.state[0]));
 });

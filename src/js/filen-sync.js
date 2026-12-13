@@ -49,12 +49,15 @@ export function commonAncestor(index,revisions){
  const ancestors=rev=>{const seen=new Set(),pending=[rev];while(pending.length){const next=pending.pop();if(seen.has(next))continue;seen.add(next);pending.push(...index.get(next)?.parents||[]);}return seen;};
  let common=null;
  for(const rev of revisions){const set=ancestors(rev);common=common?new Set([...common].filter(r=>set.has(r))):set;}
- const shared=[...common||[]],covered=new Set();
+ const shared=[...common||[]].filter(rev=>index.has(rev)),covered=new Set();
  for(const rev of shared)for(const older of ancestors(rev))if(older!==rev)covered.add(older);
  return shared.filter(rev=>!covered.has(rev)).sort()[0]||null;
 }
 // Append-only revisions avoid lost writes: there is no shared mutable manifest or
 // last-writer-wins overwrite. Only headers are cached locally; text stays in notes.
+// The one exception is an emptied trash: once a tombstone is the only head of an
+// item, its earlier revisions are erased from the cloud, and every device accepts
+// that gap for that item alone.
 //
 // baseline[key] is the revision this device's copy of an item descends from.
 // It advances the moment a local edit is queued for upload, so further typing
@@ -95,19 +98,40 @@ export class FilenSync extends EventTarget {
    remote.add(revision);delete record.outbox[revision];
   }
   const cached=(await this.db.all('filen-revisions')).filter(r=>r.account===account);
-  // Missing revisions are not interpreted as note deletions. Recreate them only
-  // through an explicit reconnect/recovery; never erase local text on listing loss.
-  if(cached.some(r=>!remote.has(r.revision)))throw Error('Mancano versioni nella cartella Filen. Le note locali sono al sicuro; ripristina la cartella cloud prima di sincronizzare.');
-  const index=new Map(cached.map(r=>[r.revision,r])),bodies=new Map();
+  const missing=cached.filter(r=>!remote.has(r.revision));
+  const index=new Map(cached.filter(r=>remote.has(r.revision)).map(r=>[r.revision,r])),bodies=new Map();
   const remember=async event=>{
-   const header={id:account+':'+event.revision,account,revision:event.revision,key:keyOf(event.item),parents:event.parents};
+   const header={id:account+':'+event.revision,account,revision:event.revision,key:keyOf(event.item),parents:event.parents,purged:isTombstone(event.item)};
    await this.db.put('filen-revisions',header);index.set(event.revision,header);bodies.set(event.revision,event);
   };
   const unknown=[...remote].filter(rev=>!index.has(rev));
   // Bound concurrent decryptions/downloads to keep the editor responsive.
   for(let at=0;at<unknown.length;at+=4)await Promise.all(unknown.slice(at,at+4).map(async rev=>remember(await parseEvent(await provider.read(rev),rev))));
-  for(const entry of index.values())for(const parent of entry.parents)if(!index.has(parent)||index.get(parent).key!==entry.key)throw Error('Cronologia cloud incompleta: riprova quando la connessione è stabile.');
   const get=async rev=>{if(!bodies.has(rev))bodies.set(rev,await parseEvent(await provider.read(rev),rev));return bodies.get(rev);};
+  const observed=new Map(this.local().map(item=>[keyOf(item),item]));
+  // An item counts as permanently deleted only on explicit evidence: a tombstone
+  // held here or stored in the cloud. Headers cached before tombstones were
+  // flagged are read once.
+  const erased=new Map(),wasPurged=async key=>{
+   if(!erased.has(key)){
+    let found=isTombstone(observed.get(key));
+    for(const entry of [...index.values()]){
+     if(found)break;if(entry.key!==key)continue;
+     if(entry.purged===undefined){entry.purged=isTombstone((await get(entry.revision)).item);await this.db.put('filen-revisions',entry);}
+     found=entry.purged;
+    }
+    erased.set(key,found);
+   }
+   return erased.get(key);
+  };
+  // Any other missing revision is not interpreted as a note deletion. Recreate it
+  // only through an explicit reconnect/recovery; never erase local text on listing loss.
+  for(const entry of missing)if(!await wasPurged(entry.key))throw Error('Mancano versioni nella cartella Filen. Le note locali sono al sicuro; ripristina la cartella cloud prima di sincronizzare.');
+  for(const entry of missing)await this.db.remove('filen-revisions',entry.id);
+  for(const entry of [...index.values()])for(const parent of entry.parents){
+   if(index.has(parent)){if(index.get(parent).key!==entry.key)throw Error('Cronologia cloud incompleta: riprova quando la connessione è stabile.');}
+   else if(!await wasPurged(entry.key))throw Error('Cronologia cloud incompleta: riprova quando la connessione è stabile.');
+  }
   const publish=async(item,parents,local=false)=>{
    const event=await eventFor(item,parents),content=serializeEvent(event);
    if(encode.encode(content).byteLength>16*1024*1024)throw Error('Nota troppo grande per Filen (limite 16 MB). La copia locale resta salvata.');
@@ -126,7 +150,6 @@ export class FilenSync extends EventTarget {
   };
   let heads=headsOf([...index.values()]);
   // Upload local edits as children of the revision they were made from.
-  const observed=new Map(this.local().map(item=>[keyOf(item),item]));
   for(const item of observed.values()){
    if(this.stopping)return false;
    const key=keyOf(item),base=record.baseline[key],hash=await digest(signature(item));
@@ -158,6 +181,21 @@ export class FilenSync extends EventTarget {
    // typing during any network wait is never overwritten. When it declines, the
    // baseline stays on this device's own revision and the next pass merges again.
    if(await this.apply(merged.item,expected))record.baseline[key]={heads:[merged.revision],hash:await digest(signature(merged.item))};
+  }
+  // Erase the text of permanently deleted items. Only when this device holds the
+  // tombstone and it is the single cloud head: nothing newer can be lost. An edit
+  // uploaded meanwhile carries its full text and still wins the next merge.
+  heads=headsOf([...index.values()]);
+  const history=new Map();for(const entry of index.values()){if(!history.has(entry.key))history.set(entry.key,[]);history.get(entry.key).push(entry);}
+  for(const item of this.local()){
+   if(!isTombstone(item))continue;
+   if(this.stopping)return false;
+   const key=keyOf(item),base=record.baseline[key],revisions=heads.get(key)||[];
+   if(revisions.length!==1||history.get(key).length<2||base?.heads.join()!==revisions[0]||base.hash!==await digest(signature(item)))continue;
+   for(const entry of history.get(key)){
+    if(entry.revision===revisions[0])continue;
+    await provider.remove(entry.revision);remote.delete(entry.revision);index.delete(entry.revision);await this.db.remove('filen-revisions',entry.id);
+   }
   }
   return true;
  }
