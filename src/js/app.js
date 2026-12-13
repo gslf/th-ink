@@ -10,7 +10,7 @@ import {TagIndex} from './tag-index.js';
 import {t,getLocale,getLanguage,getLanguagePreference,configureLanguage,setLanguagePreference,validPreference,bindStaticTranslations,updateLanguageMetadata} from './i18n.js';
 import {FilenSession} from './filen-session.js';
 import {FilenSync,cleanItem,keyOf,signature} from './filen-sync.js';
-import {isTombstone,tombstone} from './merge.js';
+import {isTombstone} from './merge.js';
 import {createFilen,FilenProvider} from './filen-provider.js';
 import {filenSettings} from './filen-ui.js';
 import {DailyBackup} from './daily-backup.js';
@@ -51,23 +51,34 @@ const mobileLayout=matchMedia('(max-width:760px)');
 const persistence=new Persistence();
 const filenSession=new FilenSession(db);
 let filenAuthEpoch=0;
-const cloud=new FilenSync({db,local:syncItems,apply:applySyncItem,before:flush,enabled:()=>!state.readOnly&&!document.hidden&&navigator.onLine});
+const cloud=new FilenSync({db,local:syncItems,apply:applySyncItem,purged:()=>[...state.purged.values()].map(e=>({key:e.kind+':'+e.id,at:e.at})),purge:purgeSyncItem,register:applyRegister,before:flush,enabled:()=>!state.readOnly&&!document.hidden&&navigator.onLine});
 const dailyBackup=new DailyBackup({db,before:flush});
 const publisher=new Publisher({db,before:flush,snapshot:()=>({notes:state.notes,folders:state.folders}),enabled:()=>!state.readOnly});
 publisher.addEventListener('change',()=>document.querySelectorAll('[data-publish-status]').forEach(el=>el.textContent=t(publisher.message)));
 function showPublish(){return publishSettings({modal,publisher,folders:state.folders,notes:state.notes,readOnly:state.readOnly});}
 cloud.addEventListener('change',()=>document.querySelectorAll('[data-filen-status]').forEach(el=>el.textContent=t(cloud.message)));
 dailyBackup.addEventListener('change',()=>{document.querySelectorAll('[data-backup-status]').forEach(el=>el.textContent=dailyBackup.config.lastRequested?t('Download richiesto: ')+dailyBackup.config.lastRequested:t('Uno ZIP al giorno durante l’uso dell’app.'));document.querySelectorAll('[data-backup-download]').forEach(el=>el.disabled=!dailyBackup.blob);});
-// Permanently deleted items stay known to the cloud as tombstones, unless the
-// same id is alive again (for example after restoring a backup).
-const purgedItem=entry=>cleanItem(tombstone(entry.kind,entry.id,entry.at));
-function syncItems(){
- const items=[...state.folders.map(f=>cleanItem({...f,kind:'folder',parent:f.parent||null})),...state.notes.map(n=>cleanItem({...n,kind:'note',folder:n.folder||null}))];
- if(!state.purged.size)return items;
- const alive=new Set(items.map(keyOf));
- return [...items,...[...state.purged.values()].filter(e=>!alive.has(e.kind+':'+e.id)).map(purgedItem)];
+function syncItems(){return [...state.folders.map(f=>cleanItem({...f,kind:'folder',parent:f.parent||null})),...state.notes.map(n=>cleanItem({...n,kind:'note',folder:n.folder||null}))];}
+function currentSyncItem(item){const value=(item.kind==='note'?state.notes:state.folders).find(n=>n.id===item.id);return value?cleanItem({...value,kind:item.kind}):null;}
+// state.purged lists what was deleted for good, here or on another device. The
+// cloud keeps the same list in one register file; entries expire after a year.
+async function applyRegister({entries,expired}){
+ let changed=false;
+ for(const [key,at] of entries){if(state.purged.get(key)?.at>=at)continue;const split=key.indexOf(':');state.purged.set(key,{kind:key.slice(0,split),id:key.slice(split+1),at});changed=true;}
+ for(const [key,at] of expired)if(state.purged.get(key)?.at<=at){state.purged.delete(key);changed=true;}
+ if(changed)await db.put('settings',{id:'purged',value:[...state.purged.values()]});
 }
-function currentSyncItem(item){const value=(item.kind==='note'?state.notes:state.folders).find(n=>n.id===item.id);if(value)return cleanItem({...value,kind:item.kind});const gone=state.purged.get(keyOf(item));return gone?purgedItem(gone):null;}
+// Another device emptied its trash: drop the unchanged local copy as well.
+async function purgeSyncItem(item,expected,at){
+ if(state.readOnly)return false;
+ let reopen=false;
+ const operation=state.saveQueue.catch(()=>{}).then(async()=>{
+  const current=currentSyncItem(item);if(!current||signature(current)!==expected)return false;
+  reopen=await purgeItems([{kind:item.kind,id:item.id,at}]);return true;
+ });state.saveQueue=operation;
+ void operation.then(()=>{if(reopen&&!note())return openNote(firstNote());}).catch(report);
+ return operation;
+}
 function unindex(ids){for(const id of ids){state.tagIndex.remove(id);state.undo.delete(id);state.redo.delete(id);state.dirty.delete(id);}reminders.forget(ids);searchWorker?.postMessage({type:'remove',ids});}
 const firstNote=()=>state.notes.find(n=>!n.deleted)?.id||null;
 // Removes items for good. Returns true when the open note was among them.
@@ -111,7 +122,7 @@ async function applySyncItem(item,expected){
  const operation=state.saveQueue.catch(()=>{}).then(async()=>{
   const current=currentSyncItem(item);if((current?signature(current):null)!==expected)return false;
   if(current&&signature(current)===signature(item))return true;
-  // Another device emptied its trash: drop the local copy as well.
+  // Placeholder left by 0.2.2 builds that kept one empty file per deleted item.
   if(isTombstone(item)){reopen=await purgeItems([{kind:item.kind,id:item.id,at:item.updated}]);return true;}
   const {kind,...value}=item;value.trashGroup=value.trashGroup||null;if(kind==='folder')value.deleted=!!value.deleted;
   if(kind==='folder'){
@@ -127,7 +138,6 @@ async function applySyncItem(item,expected){
    if(state.current===value.id){const stack=state.undo.get(value.id)||[];if(current){stack.push({title:current.title,body:current.body,...noteProperties(current),start:editor.selectionStart,end:editor.selectionEnd});state.undo.set(value.id,stack.slice(-100));state.redo.set(value.id,[]);}const start=editor.selectionStart,end=editor.selectionEnd;spoken.cancel();title.value=value.title;editor.value=value.body;editor.setSelectionRange(Math.min(start,value.body.length),Math.min(end,value.body.length));title.readOnly=editor.readOnly=!!value.deleted;count();resize();if(state.preview){$('#preview').innerHTML=renderMarkdown(value.body);reminders.decorate();}}
    $('#save-state').textContent=t('Salvataggio…');try{await db.saveNote(value);if(old)old.reminders=value.reminders||[];}catch(e){state.dirty.add(value.id);$('#save-state').textContent=t('Non salvato');throw e;}finally{updateSaveStatus();}index([value]);channel?.postMessage({type:'changed',id:value.id});
   }
-  if(state.purged.delete(keyOf(item)))await db.put('settings',{id:'purged',value:[...state.purged.values()]});
   refresh();renderNoteProperties();if(note()){const path=folderPath(note().folder,state.folders).join(' / ');$('#breadcrumb').textContent=path||t('Appunti');$('#folder-label').textContent=note().deleted?t('NEL CESTINO'):path||t('Senza cartella');$('#pin-note').textContent=note().pinned?'✦':'☆';$('#pin-note').setAttribute('aria-pressed',String(!!note().pinned));}dailyBackup.invalidate();return true;
  });state.saveQueue=operation;
  // Opening another note waits on the save queue, so it runs after this step.

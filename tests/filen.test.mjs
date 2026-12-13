@@ -18,12 +18,20 @@ class Remote {
  async read(rev){return this.files.get(rev);}
  async write(rev,name,text){this.writes++;this.files.set(rev,text);}
  async remove(rev){this.files.delete(rev);}
+ registerFiles=new Map();
+ registers(){return [...this.registerFiles.keys()];}
+ async readRegister(hash){return this.registerFiles.get(hash);}
+ async writeRegister(hash,text){this.registerFiles.set(hash,text);}
+ async removeRegister(hash){this.registerFiles.delete(hash);}
 }
 const note=(body='Caffè. Italiano e English.')=>({kind:'note',id:'n1',title:'Titolo ☕',body,folder:null,created:1,updated:2,pinned:false,deleted:false});
-async function client(remote,items=[]){
- const db=new DB(),state=structuredClone(items);
- const sync=new FilenSync({db,local:()=>structuredClone(state),apply:async(item,expected)=>{const at=state.findIndex(n=>keyOf(n)===keyOf(item)),old=state[at];if((old?signature(old):null)!==expected)return false;if(at<0)state.push(structuredClone(item));else state[at]=structuredClone(item);return true;}});
- await sync.attach(remote);return {sync,state,db};
+async function client(remote,items=[],clock={now:1e12}){
+ const db=new DB(),state=structuredClone(items),purged=new Map();
+ const drop=(id,at)=>{const i=state.findIndex(n=>n.id===id),key=keyOf(state[i]);state.splice(i,1);purged.set(key,at);};
+ const sync=new FilenSync({db,now:()=>clock.now,local:()=>structuredClone(state),purged:()=>[...purged].map(([key,at])=>({key,at})),
+  purge:async(item,expected,at)=>{const old=state.find(n=>keyOf(n)===keyOf(item));if(!old||signature(old)!==expected)return false;drop(old.id,at);return true;},
+  register:async({entries,expired})=>{for(const [key,at] of entries)if(!(purged.get(key)>=at))purged.set(key,at);for(const [key,at] of expired)if(purged.get(key)<=at)purged.delete(key);},apply:async(item,expected)=>{const at=state.findIndex(n=>keyOf(n)===keyOf(item)),old=state[at];if((old?signature(old):null)!==expected)return false;if(at<0)state.push(structuredClone(item));else state[at]=structuredClone(item);return true;}});
+ await sync.attach(remote);return {sync,state,db,purged,clock,empty:id=>drop(id,clock.now)};
 }
 const edit=(client,body)=>{const n=client.state.find(n=>n.id==='n1');n.body=body;n.updated++;};
 test('Filen: Markdown round trip, unicode and tamper detection',async()=>{const e=await eventFor(note('Hello\n<!-- -->\nàèì'));assert.deepEqual(await parseEvent(serializeEvent(e),e.revision),e);await assert.rejects(parseEvent(serializeEvent(e)+'x',e.revision));});
@@ -153,45 +161,54 @@ test('Filen: no path ever creates an extra note',async()=>{
  await settle(a,b);assert.equal(a.state.length,1);assert.equal(b.state.length,1);assert.equal(body(a),body(b));
  for(const text of r.files.values())assert.ok(!text.includes('copia recuperata'));
 });
-test('Filen: emptying the trash removes the note everywhere; an edit elsewhere survives',async()=>{
- const {tombstone,isTombstone,mergeItems}=await import('../src/js/merge.js');
- const purge=c=>{const at=c.state.findIndex(n=>n.id==='n1');c.state[at]=cleanItem(tombstone('note','n1',9));};
- const r=new Remote(),a=await client(r,[note()]);await a.sync.sync();const b=await client(r);await b.sync.sync();
- a.state[0].deleted=true;a.state[0].updated++;await a.sync.sync();purge(a);await a.sync.sync();await b.sync.sync();
- assert.ok(isTombstone(b.state[0]));assert.equal(b.state[0].body,'');
- const writes=r.writes;await a.sync.sync();await b.sync.sync();assert.equal(r.writes,writes);
- // A device that kept writing wins over a purge it never saw.
- const r2=new Remote(),c=await client(r2,[note()]);await c.sync.sync();const d=await client(r2);await d.sync.sync();
- purge(c);edit(d,'Still needed.');await c.sync.sync();await d.sync.sync();await c.sync.sync();
- assert.equal(c.state[0].body,'Still needed.');assert.equal(c.state[0].deleted,false);assert.deepEqual(c.state,d.state);
- const gone=cleanItem(tombstone('note','n1',9)),trashed={...note(),deleted:true};
- assert.ok(isTombstone(mergeItems(note(),gone,trashed)));assert.ok(isTombstone(mergeItems(note(),trashed,gone)));
- // Tombstones of items the cloud never held are not uploaded.
- const r3=new Remote(),e=await client(r3,[gone]);await e.sync.sync();assert.equal(r3.writes,0);
-});
-test('Filen: an emptied trash erases the note text from the cloud on every path',async()=>{
- const {tombstone,isTombstone}=await import('../src/js/merge.js');
- const purge=c=>{const at=c.state.findIndex(n=>n.id==='n1');c.state[at]=cleanItem(tombstone('note','n1',9));};
+test('Filen: an emptied trash erases the note from the cloud and from every device',async()=>{
  const texts=r=>[...r.files.values()].join('\n');
  const r=new Remote(),a=await client(r,[note('Secret one.'),{...note('Keep me.'),id:'n2'}]);await a.sync.sync();
  edit(a,'Secret two.');await a.sync.sync();const b=await client(r);await b.sync.sync();assert.equal(r.files.size,3);
- purge(a);await a.sync.sync();
- // Only the empty tombstone and the untouched note remain.
- assert.equal(r.files.size,2);assert.doesNotMatch(texts(r),/Secret|Titolo/);assert.match(texts(r),/Keep me\./);
- // A device that cached the erased revisions, and a new one, both follow.
- await b.sync.sync();assert.ok(isTombstone(b.state.find(n=>n.id==='n1')));assert.equal(b.state.find(n=>n.id==='n2').body,'Keep me.');
- const c=await client(r);await c.sync.sync();assert.ok(isTombstone(c.state.find(n=>n.id==='n1')));
- const writes=r.writes;for(const d of [a,b,c])await d.sync.sync();assert.equal(r.writes,writes);assert.equal(r.files.size,2);
- // A device that purges after receiving the note erases too, and losing a
- // revision of a live note still stops synchronization.
- for(const [rev,text] of r.files)if(text.includes('Keep me.'))r.files.delete(rev);
- await assert.rejects(b.sync.sync(),/Mancano versioni/);assert.equal(b.state.find(n=>n.id==='n2').body,'Keep me.');
- // An edit made offline before the purge was seen survives with its whole text.
- const r2=new Remote(),x=await client(r2,[note('Old text.')]);await x.sync.sync();const y=await client(r2);await y.sync.sync();
- purge(x);await x.sync.sync();assert.equal(r2.files.size,1);
+ a.state[0].deleted=true;a.state[0].updated++;a.empty('n1');await a.sync.sync();
+ // No placeholder file: only the other note and one register remain.
+ assert.equal(r.files.size,1);assert.equal(r.registerFiles.size,1);assert.doesNotMatch(texts(r)+[...r.registerFiles.values()].join(),/Secret|Titolo/);
+ // A device that cached the erased revisions drops its unchanged copy; a new one never sees the note.
+ await b.sync.sync();assert.deepEqual(b.state.map(n=>n.id),['n2']);assert.equal(b.state[0].body,'Keep me.');
+ const c=await client(r);await c.sync.sync();assert.deepEqual(c.state.map(n=>n.id),['n2']);
+ const writes=r.writes;for(const d of [a,b,c])await d.sync.sync();assert.equal(r.writes,writes);assert.equal(r.files.size,1);assert.equal(r.registerFiles.size,1);
+ // Without a register entry, a missing file still stops synchronization and deletes nothing.
+ r.files.clear();await assert.rejects(b.sync.sync(),/Mancano versioni/);assert.equal(b.state[0].body,'Keep me.');
+});
+test('Filen: an edit made before the purge was seen survives it, and can be purged again',async()=>{
+ const r=new Remote(),x=await client(r,[note('Old text.')]);await x.sync.sync();const y=await client(r);await y.sync.sync();
+ x.empty('n1');await x.sync.sync();assert.equal(r.files.size,0);
  edit(y,'Old text.\nNew line.');await y.sync.sync();await x.sync.sync();await y.sync.sync();
- assert.equal(x.state[0].body,'Old text.\nNew line.');assert.equal(x.state[0].deleted,false);assert.deepEqual(x.state,y.state);
- // Purged again, everything including the first tombstone is erased.
- purge(y);await y.sync.sync();assert.equal(r2.files.size,1);assert.doesNotMatch(texts(r2),/Old text|New line/);
- await x.sync.sync();assert.ok(isTombstone(x.state[0]));
+ assert.equal(x.state[0].body,'Old text.\nNew line.');assert.deepEqual(x.state,y.state);assert.equal(r.files.size,1);
+ y.clock.now=x.clock.now+=1000;y.empty('n1');await y.sync.sync();await x.sync.sync();
+ assert.equal(r.files.size,0);assert.equal(x.state.length,0);assert.equal(r.registerFiles.size,1);
+ // An edit uploaded while the history was being erased is repaired into a single revision.
+ const r2=new Remote(),p=await client(r2,[note('One.')]);await p.sync.sync();const q=await client(r2);await q.sync.sync();
+ edit(q,'One.\nTwo.');const list=r2.list.bind(r2);let raced=false;
+ r2.list=async()=>{const seen=await list();if(!raced){raced=true;p.empty('n1');await p.sync.sync();}return seen;};
+ await q.sync.sync();await q.sync.sync();await p.sync.sync();await q.sync.sync();
+ assert.equal(p.state[0].body,'One.\nTwo.');assert.deepEqual(p.state,q.state);assert.equal(r2.files.size,1);
+ const fresh=await client(r2);await fresh.sync.sync();assert.deepEqual(fresh.state,q.state);
+});
+test('Filen: simultaneous purges merge into one register; entries expire after twelve months',async()=>{
+ const {REGISTER_TTL,serializeRegister,parseRegister,digest}=await import('../src/js/filen-sync.js');
+ const clock={now:1e12},items=[note('A'),{...note('B'),id:'n2'},{...note('C'),id:'n3'}];
+ const r=new Remote(),a=await client(r,items,clock);await a.sync.sync();const b=await client(r,[],clock);await b.sync.sync();
+ a.empty('n1');b.empty('n2');await a.sync.sync();await b.sync.sync();
+ // A register written at the same moment by a third device is a second file.
+ const other=serializeRegister([['note:n9',clock.now]]);r.registerFiles.set(await digest(other),other);assert.equal(r.registerFiles.size,2);
+ await a.sync.sync();await b.sync.sync();await a.sync.sync();
+ assert.equal(r.registerFiles.size,1);assert.deepEqual(a.state.map(n=>n.id),['n3']);assert.deepEqual(a.state,b.state);
+ assert.deepEqual([...a.purged.keys()].sort(),['note:n1','note:n2','note:n9']);assert.deepEqual([...b.purged.keys()].sort(),[...a.purged.keys()].sort());assert.equal(r.files.size,1);
+ await assert.rejects(parseRegister(other+' ',await digest(other)));
+ clock.now+=REGISTER_TTL+1;await a.sync.sync();await b.sync.sync();
+ assert.equal(r.registerFiles.size,0);assert.equal(a.purged.size,0);assert.equal(b.purged.size,0);assert.equal(a.state[0].body,'C');assert.equal(b.state[0].body,'C');
+});
+test('Filen: placeholders left by earlier 0.2.2 builds are cleaned up',async()=>{
+ const {tombstone}=await import('../src/js/merge.js');
+ const r=new Remote(),a=await client(r,[note('Secret.')]);await a.sync.sync();
+ // The old build replaced the note with an empty trashed item and uploaded it.
+ a.state[0]=cleanItem(tombstone('note','n1',9));await a.sync.sync();assert.equal(r.files.size,2);
+ // The new build keeps a register entry instead.
+ a.empty('n1');await a.sync.sync();assert.equal(r.files.size,0);assert.equal(r.registerFiles.size,1);
 });
